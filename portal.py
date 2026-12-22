@@ -18,6 +18,35 @@ from pdf_engine import PDF
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("PORTAL_DB", ROOT / "portal.sqlite3"))
 DEMO = os.environ.get("PORTAL_DEMO", "1") == "1"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
+ password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','classroom','subject','parent')));
+CREATE TABLE IF NOT EXISTS classrooms(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS subjects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS teaching(user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ class_id INTEGER REFERENCES classrooms(id) ON DELETE CASCADE, subject_id INTEGER REFERENCES subjects(id) ON DELETE CASCADE,
+ UNIQUE(user_id,class_id,subject_id));
+CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+ class_id INTEGER NOT NULL REFERENCES classrooms(id), attendance REAL NOT NULL DEFAULT 100 CHECK(attendance BETWEEN 0 AND 100));
+CREATE TABLE IF NOT EXISTS children(parent_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ student_id INTEGER REFERENCES students(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,student_id));
+CREATE TABLE IF NOT EXISTS marks(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+ subject_id INTEGER NOT NULL REFERENCES subjects(id), exam TEXT NOT NULL, score REAL NOT NULL,
+ maximum REAL NOT NULL CHECK(maximum>0 AND score>=0 AND score<=maximum), remarks TEXT NOT NULL DEFAULT '',
+ updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(student_id,subject_id,exam));
+CREATE TABLE IF NOT EXISTS subject_attendance(student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+ subject_id INTEGER NOT NULL REFERENCES subjects(id), percentage REAL NOT NULL CHECK(percentage BETWEEN 0 AND 100),
+ PRIMARY KEY(student_id,subject_id));
+CREATE TABLE IF NOT EXISTS announcements(id INTEGER PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id),
+ class_id INTEGER REFERENCES classrooms(id), subject_id INTEGER REFERENCES subjects(id), title TEXT NOT NULL,
+ body TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+ subject_id INTEGER REFERENCES subjects(id), sender INTEGER NOT NULL REFERENCES users(id),
+ recipient INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(student_id, sender, recipient, subject_id);
+"""
 @contextmanager
 def database():
     con = sqlite3.connect(DB, timeout=10)
