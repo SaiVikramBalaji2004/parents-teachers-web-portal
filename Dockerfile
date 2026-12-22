@@ -7,4 +7,4 @@ RUN python make_guide.py
 ENV PORTAL_DB=/data/portal.sqlite3 PORTAL_DEMO=0 PORTAL_SECURE_COOKIE=1
 USER portal
 EXPOSE 8000
-CMD ["gunicorn","--preload","--workers","2","--threads","4","--bind","0.0.0.0:8000","wsgi:application"]
+CMD ["sh", "-c", "exec gunicorn --preload --workers 1 --threads 4 --bind 0.0.0.0:${PORT:-8000} wsgi:application"]
