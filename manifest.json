@@ -1,0 +1,9 @@
+{
+  "name": "CampusBridge School Portal",
+  "short_name": "CampusBridge",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f6fa",
+  "theme_color": "#10283f",
+  "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}
