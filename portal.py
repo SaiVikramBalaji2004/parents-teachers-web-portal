@@ -18,6 +18,9 @@ from pdf_engine import PDF
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("PORTAL_DB", ROOT / "portal.sqlite3"))
 DEMO = os.environ.get("PORTAL_DEMO", "1") == "1"
+SOURCE_LOGIN_LIMIT = 60
+ACCOUNT_LOGIN_LIMIT = 15
+LOGIN_WINDOW_SECONDS = 300
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
  password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','classroom','subject','parent')));
@@ -45,8 +48,16 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, student_id INTEGER N
  recipient INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS login_attempts(source TEXT NOT NULL, email TEXT NOT NULL,
+ failures INTEGER NOT NULL CHECK(failures>0), expires INTEGER NOT NULL,
+ PRIMARY KEY(source,email));
+CREATE INDEX IF NOT EXISTS login_attempts_expiry ON login_attempts(expires);
+CREATE TABLE IF NOT EXISTS login_source_attempts(source TEXT PRIMARY KEY,
+ failures INTEGER NOT NULL CHECK(failures>0), expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS login_source_attempts_expiry ON login_source_attempts(expires);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(student_id, sender, recipient, subject_id);
 """
+
 @contextmanager
 def database():
     con = sqlite3.connect(DB, timeout=10)
@@ -204,7 +215,7 @@ def pdf_report(s,marks):
     def header():
         pdf.page()
         pdf.rect(0,746,595,96,"0.06 0.16 0.25")
-        pdf.text(40,802,11,"CAMPUSBRIDGE  |  SCHOOL PORTAL","0.65 0.85 1")
+        pdf.text(40,802,11,"CSK SCHOOL  |  SCHOOL PORTAL","0.65 0.85 1")
         pdf.text(40,770,23,"Student progress report","1 1 1")
     header()
     y=714
@@ -238,7 +249,7 @@ def pdf_report(s,marks):
         y-=8
     for i,commands in enumerate(pdf.pages):
         commands.append("0.85 0.89 0.93 rg 40 35 515 1 re f")
-        pdf.text(40,20,9,"CampusBridge  |  Student records","0.32 0.41 0.50")
+        pdf.text(40,20,9,"CSK School  |  Student records","0.32 0.41 0.50")
         commands.append(pdf.pages[-1].pop())
         pdf.text(495,20,9,f"{i+1} / {len(pdf.pages)}","0.32 0.41 0.50")
         commands.append(pdf.pages[-1].pop())
@@ -391,7 +402,6 @@ def api(c,u,method,path,data):
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads=True
 
-ATTEMPTS={}
 def application(env,start):
     method=env["REQUEST_METHOD"]
     path=env.get("PATH_INFO","/")
@@ -435,17 +445,47 @@ def application(env,start):
                 elif path=="/api/login" and method=="POST":
                     ip=env.get("REMOTE_ADDR","")
                     now=int(time.time())
-                    count,until=ATTEMPTS.get(ip,(0,0))
-                    require(now>=until or count<15,429,"Too many attempts. Try again later.")
-                    if now>=until:
-                        count=0
                     email=text(data,"email",254).lower()
                     password=text(data,"password",200)
+                    source_attempts=c.execute("SELECT failures,expires FROM login_source_attempts WHERE source=?",(ip,)).fetchone()
+                    account_attempts=c.execute("SELECT failures,expires FROM login_attempts WHERE source=? AND email=?",
+                                               (ip,email)).fetchone()
+                    require(source_attempts is None or source_attempts["expires"]<=now or
+                            source_attempts["failures"]<SOURCE_LOGIN_LIMIT,
+                            429,"Too many attempts from this address. Try again later.")
+                    require(account_attempts is None or account_attempts["expires"]<=now or
+                            account_attempts["failures"]<ACCOUNT_LOGIN_LIMIT,
+                            429,"Too many attempts for this account. Try again later.")
                     u=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
                     if not u or not verify(password,u["password"]):
-                        ATTEMPTS[ip]=(count+1,now+300)
+                        c.execute("BEGIN IMMEDIATE")
+                        c.execute("DELETE FROM login_attempts WHERE expires<=?",(now,))
+                        c.execute("DELETE FROM login_source_attempts WHERE expires<=?",(now,))
+                        source_attempts=c.execute("SELECT failures FROM login_source_attempts WHERE source=?",(ip,)).fetchone()
+                        account_attempts=c.execute("SELECT failures FROM login_attempts WHERE source=? AND email=?",
+                                                   (ip,email)).fetchone()
+                        require(source_attempts is None or source_attempts["failures"]<SOURCE_LOGIN_LIMIT,
+                                429,"Too many attempts from this address. Try again later.")
+                        require(account_attempts is None or account_attempts["failures"]<ACCOUNT_LOGIN_LIMIT,
+                                429,"Too many attempts for this account. Try again later.")
+                        source_failures=source_attempts["failures"]+1 if source_attempts else 1
+                        account_failures=account_attempts["failures"]+1 if account_attempts else 1
+                        c.execute("""INSERT INTO login_source_attempts(source,failures,expires) VALUES(?,?,?)
+                            ON CONFLICT(source) DO UPDATE SET failures=excluded.failures,expires=excluded.expires""",
+                            (ip,source_failures,now+LOGIN_WINDOW_SECONDS))
+                        c.execute("""INSERT INTO login_attempts(source,email,failures,expires) VALUES(?,?,?,?)
+                            ON CONFLICT(source,email) DO UPDATE SET failures=excluded.failures,expires=excluded.expires""",
+                            (ip,email,account_failures,now+LOGIN_WINDOW_SECONDS))
+                        c.commit()
                         raise Error(401,"Invalid email or password")
-                    ATTEMPTS.pop(ip,None)
+                    # Recheck the credential while holding SQLite's write lock.
+                    # A password reset that commits first must invalidate this login.
+                    c.execute("BEGIN IMMEDIATE")
+                    current=c.execute("SELECT id,password FROM users WHERE email=?",(email,)).fetchone()
+                    require(current is not None and current["id"]==u["id"] and
+                            hmac.compare_digest(current["password"],u["password"]),
+                            401,"Invalid email or password")
+                    c.execute("DELETE FROM login_attempts WHERE source=? AND email=?",(ip,email))
                     token=secrets.token_urlsafe(32)
                     csrf=secrets.token_urlsafe(24)
                     c.execute("DELETE FROM sessions WHERE expires<?",(now,))
@@ -459,7 +499,13 @@ def application(env,start):
                     require(session is not None,401,"Please sign in")
                     u={k:session[k] for k in ("id","name","email","role")}
                     if method!="GET":
-                        require(hmac.compare_digest(env.get("HTTP_X_CSRF_TOKEN",""),session["csrf"]),403,"Invalid request token")
+                        # Serialize writes with password resets and session revocations.
+                        c.execute("BEGIN IMMEDIATE")
+                        active=c.execute("SELECT csrf FROM sessions WHERE token=? AND expires>?",
+                                         (token,int(time.time()))).fetchone()
+                        require(active is not None,401,"Please sign in")
+                        require(hmac.compare_digest(env.get("HTTP_X_CSRF_TOKEN",""),active["csrf"]),
+                                403,"Invalid request token")
                     if path=="/api/logout" and method=="POST":
                         c.execute("DELETE FROM sessions WHERE token=?",(token,))
                         headers.append(("Set-Cookie","portal_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"))
